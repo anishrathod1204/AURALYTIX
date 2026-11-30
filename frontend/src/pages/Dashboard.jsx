@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { gsap } from "gsap";
 import { useLocation } from "react-router-dom";
 import { Activity, ArrowUpRight, AudioLines, Check, CircleAlert, Globe2, GitBranch, LoaderCircle, Newspaper, Search, Video, CloudSun } from "lucide-react";
 import { deleteSession, getAnswerUpdate, getHealth, getSessionId, postQuery } from "../services/api";
@@ -7,10 +8,13 @@ import SiteFooter from "../components/SiteFooter";
 import VoiceInput from "../components/VoiceInput";
 import NewsCard from "../components/NewsCard";
 import VideoEmbed from "../components/VideoEmbed";
+import DashboardRenderer from "../components/DashboardRenderer";
+import InsightStats from "../components/InsightStats";
+import ChartView from "../components/ChartView";
+import ChartRecommendationCard from "../components/ChartRecommendationCard";
 import { safeExternalUrl } from "../services/safeUrl";
 
 const MapView = lazy(() => import("../components/MapView"));
-const ChartView = lazy(() => import("../components/ChartView"));
 
 const examples = [
   { number: "01", label: "Policy watch", query: "What changed in AI policy this week?" },
@@ -49,6 +53,7 @@ function WeatherSummary({ weather, mapCenter }) {
   const hasTemperature = hasNumber(weather.temperature);
   const hasHumidity = hasNumber(weather.humidity);
   const hasWind = hasNumber(weather.wind_speed);
+  const statistics = weather.statistics || {};
   return (
     <section className="panel result-section" aria-labelledby="weather-heading">
       <div className="section-heading">
@@ -65,6 +70,13 @@ function WeatherSummary({ weather, mapCenter }) {
         {hasHumidity && <div><span>Humidity</span><strong>{Math.round(Number(weather.humidity))}%</strong></div>}
         {hasWind && <div><span>Wind</span><strong>{Number(weather.wind_speed).toFixed(1)} m/s</strong></div>}
       </div>
+      {statistics.sample_count > 0 && (
+        <div className="weather-statistics" aria-label="Weather statistics">
+          <div><span>Hourly average</span><strong>{statistics.average}°C</strong></div>
+          <div><span>Low / high</span><strong>{statistics.low}° / {statistics.high}°</strong></div>
+          <div><span>Temperature range</span><strong>{statistics.range}°C</strong></div>
+        </div>
+      )}
       {mapCenter && <Suspense fallback={<div className="visualization-loading">Loading map</div>}><MapView center={mapCenter} /></Suspense>}
     </section>
   );
@@ -107,6 +119,52 @@ function SourceList({ sources }) {
   );
 }
 
+function RetrievalCoverage({ retrieval }) {
+  if (!retrieval) return null;
+  const entries = [
+    ["Web search", retrieval.web],
+    ["News", retrieval.news],
+    ["Weather", retrieval.weather],
+    ["YouTube", retrieval.videos],
+    ["GitHub", retrieval.repository],
+    ["Answer", retrieval.reasoning],
+  ];
+  const describe = (value) => ({
+    available: "Results returned",
+    "search link available": "Search link ready",
+    "not requested": "Not needed for this question",
+    "no results": "No results returned",
+    unavailable: "Provider unavailable",
+    "metadata only": "Metadata returned",
+    "repository unavailable": "Repository unavailable",
+    "specialist data unavailable": "Provider unavailable",
+    "AI synthesis pending": "Writing the brief",
+    "AI synthesis": "Source-backed synthesis",
+    "source-based response": "Source excerpts shown",
+    "reasoning timeout": "AI timed out, excerpts shown",
+    "no sources": "No written sources returned",
+    "timed out": "Provider timed out",
+  }[value] || value || "Status unavailable");
+  return (
+    <section className="panel result-section" aria-labelledby="coverage-heading">
+      <div className="section-heading">
+        <div><span className="section-kicker">Request diagnostics</span><h2 id="coverage-heading">Search coverage</h2></div>
+      </div>
+      <div className="coverage-grid">
+        {entries.map(([label, value]) => (
+          <div key={label}><span>{label}</span><strong>{describe(value)}</strong></div>
+        ))}
+      </div>
+      {Object.keys(retrieval.providers || {}).length > 0 && (
+        <div className="provider-diagnostics" aria-label="Provider connection results">
+          <span>Provider checks</span>
+          {Object.entries(retrieval.providers).map(([name, status]) => <span key={name}><strong>{name}</strong> {status}</span>)}
+        </div>
+      )}
+    </section>
+  );
+}
+
 function RepositorySummary({ repository }) {
   if (!repository) return null;
   return (
@@ -139,17 +197,46 @@ export default function Dashboard() {
   const [error, setError] = useState("");
   const [health, setHealth] = useState(null);
   const [clearingSession, setClearingSession] = useState(false);
+  const [historyPlan, setHistoryPlan] = useState(null);
   const inputRef = useRef(null);
+  const resultsRef = useRef(null);
 
   useEffect(() => {
     getHealth().then(setHealth).catch(() => setHealth({ status: "offline", integrations: {} }));
   }, []);
 
   useEffect(() => {
+    const elements = document.querySelectorAll("[data-reveal]");
+    gsap.fromTo(elements, { opacity: 0, y: 18 }, {
+      opacity: 1,
+      y: 0,
+      duration: 0.65,
+      stagger: 0.07,
+      ease: "power3.out",
+      clearProps: "transform",
+    });
+  }, []);
+
+  useEffect(() => {
+    const container = resultsRef.current;
+    if (!container || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return undefined;
+    const cards = container.querySelectorAll(
+      ".answer-panel, .chart-recommendation, .result-section, .insight-summary, .source-note",
+    );
+    const animation = gsap.fromTo(
+      cards,
+      { opacity: 0, y: 12 },
+      { opacity: 1, y: 0, duration: 0.35, stagger: 0.045, ease: "power2.out", clearProps: "transform" },
+    );
+    return () => animation.kill();
+  }, [results?.plan?.request_id, results?.query]);
+
+  useEffect(() => {
     const sharedResult = location.state?.result;
     if (sharedResult) {
       setResults(sharedResult);
       setQuery(sharedResult.transcript || sharedResult.query || "");
+      setHistoryPlan(location.state?.history_plan || null);
     }
   }, [location.state]);
 
@@ -208,6 +295,7 @@ export default function Dashboard() {
     const cleanQuery = value.trim();
     if (!cleanQuery || loading) return;
     setQuery(cleanQuery);
+    setHistoryPlan(null);
     setLoading(true);
     setError("");
     try {
@@ -234,6 +322,7 @@ export default function Dashboard() {
 
   const handleVoiceResult = (response) => {
     setResults(response);
+    setHistoryPlan(null);
     setQuery(response.transcript || "");
     setError("");
   };
@@ -260,12 +349,15 @@ export default function Dashboard() {
   const videos = Array.isArray(dashboard.videos) ? dashboard.videos : [];
   const weather = dashboard.weather || null;
   const mapCenter = Array.isArray(dashboard.map_center) && dashboard.map_center.length === 2 ? dashboard.map_center : null;
+  const videoSearchUrl = dashboard.video_search_url || "https://www.youtube.com/results?search_query=" + encodeURIComponent(results?.query || query);
 
   return (
     <div className="site-shell">
       <Navbar />
       <main className="dashboard-main">
-        <header className="page-heading series-heading">
+        <div className="aurora-orb aurora-orb-one" aria-hidden="true" />
+        <div className="aurora-orb aurora-orb-two" aria-hidden="true" />
+        <header className="page-heading series-heading" data-reveal>
           <div className="heading-overline">
             <div className="eyebrow"><span className="eyebrow-line" />AURALYTIX ORIGINAL / LIVE RESEARCH</div>
             <span className="edition-mark">RESEARCH DESK&nbsp;&nbsp; · &nbsp;&nbsp;01</span>
@@ -284,7 +376,7 @@ export default function Dashboard() {
           </div>
         </header>
 
-        <section className="provider-strip" aria-label="Provider configuration" id="connections">
+        <section className="provider-strip" aria-label="Provider configuration" id="connections" data-reveal>
           <div className="provider-strip-heading">
             <div><span className="section-kicker">Provider status</span><span className="provider-caption">Live providers and public fallbacks</span></div>
             <span className={"backend-state " + (health?.status === "healthy" ? "is-ready" : health?.status === "offline" ? "is-offline" : "is-degraded")}>
@@ -300,7 +392,7 @@ export default function Dashboard() {
         </section>
 
         <div className="workspace-grid" id="research">
-          <aside className="query-column">
+          <aside className="query-column" data-reveal>
             <section className="panel query-panel" aria-labelledby="query-heading">
               <div className="section-heading">
                 <div>
@@ -355,12 +447,12 @@ export default function Dashboard() {
                 </div>
                 <AudioLines aria-hidden="true" size={19} />
               </div>
-              <p className="panel-note">Record up to 10 seconds. The backend transcribes the clip, then searches the same sources as text input.</p>
+              <p className="panel-note">Record up to 30 seconds, review the transcript, then search the same sources as text input.</p>
               <VoiceInput onResult={handleVoiceResult} compact />
             </section>
           </aside>
 
-          <section className="results-column" aria-label="Analysis results" aria-live="polite">
+          <section className="results-column" aria-label="Analysis results" aria-live="polite" data-reveal>
             {loading ? (
               <div className="panel empty-state">
                 <LoaderCircle className="spinning-icon" aria-hidden="true" size={26} />
@@ -368,7 +460,8 @@ export default function Dashboard() {
                 <p>Checking the providers available for this question.</p>
               </div>
             ) : results ? (
-              <div className="result-stack">
+              <div className="result-stack" ref={resultsRef}>
+                {historyPlan && <DashboardRenderer plan={historyPlan} data={results.dashboard_data} />}
                 <section className="panel answer-panel" aria-labelledby="answer-heading">
                   <div className="section-heading">
                     <div>
@@ -380,11 +473,33 @@ export default function Dashboard() {
                   <p className="answer-query">{results.query || query}</p>
                   <div className="answer-copy">{results.answer || "The analysis returned without a text response."}</div>
                   {dashboard.retrieval?.reasoning === "AI synthesis pending" && <p className="answer-status-note">Sources are ready. Finishing the brief from their retrieved excerpts.</p>}
-                  {dashboard.retrieval?.reasoning === "source-based response" && <p className="answer-status-note">The reasoning provider did not finish in time. This brief uses the retrieved source excerpts directly.</p>}
+                  {dashboard.retrieval?.reasoning === "reasoning timeout" && <p className="answer-status-note">The reasoning provider did not finish in time. This brief uses the retrieved source excerpts directly.</p>}
+                  {dashboard.retrieval?.reasoning === "no sources" && <p className="answer-status-note">No written sources came back, so this request could not produce a verified current brief. Check the provider statuses below.</p>}
                 </section>
+                <ChartRecommendationCard
+                  key={results.plan?.request_id || results.query}
+                  answer={results.answer || ""}
+                  sources={sources}
+                  apiData={weather ? { weather } : {}}
+                />
 
+                <RetrievalCoverage retrieval={dashboard.retrieval} />
+                <InsightStats insights={dashboard.insights} />
+                {dashboard.insights?.charts?.length > 0 && (
+                  <section className="insight-charts" aria-label="Computed statistical diagrams">
+                    {dashboard.insights.charts.map((chart) => (
+                      <ChartView key={chart.id} title={chart.title} data={chart} />
+                    ))}
+                  </section>
+                )}
                 <RepositorySummary repository={dashboard.repository} />
                 {weather && <WeatherSummary weather={weather} mapCenter={mapCenter} />}
+                {dashboard.affairs_map && (
+                  <DashboardRenderer
+                    plan={{ components: [{ component_id: "current-affairs-map", type: "affairs_map", title: "Current affairs map" }] }}
+                    data={dashboard}
+                  />
+                )}
                 {dashboard.chart && <Suspense fallback={<div className="visualization-loading">Loading forecast chart</div>}><ChartView title={dashboard.chart.title || "Returned data"} data={dashboard.chart} /></Suspense>}
 
                 {articles.length > 0 && (
@@ -396,18 +511,26 @@ export default function Dashboard() {
                   </section>
                 )}
 
-                {videos.length > 0 && (
-                  <section className="panel result-section" aria-labelledby="videos-heading">
-                    <div className="section-heading">
-                      <div><span className="section-kicker">Retrieved data</span><h2 id="videos-heading">Related videos</h2></div>
-                    </div>
+                <section className="panel result-section" aria-labelledby="videos-heading">
+                  <div className="section-heading">
+                    <div><span className="section-kicker">Video coverage</span><h2 id="videos-heading">Related videos</h2></div>
+                    <span className="section-count">{videos.length ? `${videos.length} found` : "Search ready"}</span>
+                  </div>
+                  {videos.length > 0 ? (
                     <div className="video-grid">{videos.map((video, index) => <VideoEmbed key={video.video_id || index} video={video} />)}</div>
-                  </section>
-                )}
+                  ) : (
+                    <div className="video-search-fallback">
+                      <p>Individual video links were not returned this time. Open YouTube results for the full question.</p>
+                      <a className="text-link" href={safeExternalUrl(videoSearchUrl)} target="_blank" rel="noopener noreferrer">
+                        Search YouTube for this question <ArrowUpRight aria-hidden="true" size={14} />
+                      </a>
+                    </div>
+                  )}
+                </section>
 
                 <SourceList sources={sources} />
-                {sources.length === 0 && !weather && articles.length === 0 && videos.length === 0 && (
-                  <div className="source-note"><CircleAlert aria-hidden="true" size={16} />No structured sources were returned for this request. Check which providers are configured above.</div>
+                {sources.length === 0 && !weather && articles.length === 0 && (
+                  <div className="source-note"><CircleAlert aria-hidden="true" size={16} />No web sources were returned for this request. The search coverage above shows which providers responded.</div>
                 )}
               </div>
             ) : (

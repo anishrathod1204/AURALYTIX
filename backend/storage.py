@@ -3,10 +3,13 @@
 import os
 import sqlite3
 import threading
+import tempfile
 import time
+import json
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 _lock = threading.RLock()
 _retention_seconds = 24 * 60 * 60
@@ -14,7 +17,15 @@ _retention_seconds = 24 * 60 * 60
 
 def _database_path() -> Path:
     configured = os.getenv("AURALYTIX_DB_PATH", "").strip()
-    path = Path(configured).expanduser() if configured else Path(__file__).resolve().parent / "data" / "auralytix.sqlite3"
+    if configured:
+        path = Path(configured).expanduser()
+    elif os.getenv("VERCEL") == "1":
+        # Vercel's function bundle is read-only. /tmp is writable for the life
+        # of an instance, so use it for best-effort session context when no
+        # external database has been configured.
+        path = Path(tempfile.gettempdir()) / "auralytix.sqlite3"
+    else:
+        path = Path(__file__).resolve().parent / "data" / "auralytix.sqlite3"
     path.parent.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -28,6 +39,12 @@ def _connect() -> sqlite3.Connection:
         "content TEXT NOT NULL, created_at INTEGER NOT NULL)"
     )
     connection.execute("CREATE INDEX IF NOT EXISTS messages_session_time ON messages(session_id, created_at, id)")
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS query_history ("
+        "id TEXT PRIMARY KEY, session_id TEXT NOT NULL, query_text TEXT NOT NULL, modality TEXT NOT NULL, "
+        "intent TEXT NOT NULL, plan_json TEXT NOT NULL, created_at INTEGER NOT NULL)"
+    )
+    connection.execute("CREATE INDEX IF NOT EXISTS query_history_session_time ON query_history(session_id, created_at)")
     return connection
 
 
@@ -98,3 +115,50 @@ def storage_ready() -> bool:
         return True
     except (OSError, sqlite3.Error):
         return False
+
+
+def save_query_history(session_id: str, query: str, modality: str, intent: str, plan: Dict[str, object]) -> str:
+    history_id = str(uuid.uuid4())
+    with _lock, _connection() as connection:
+        connection.execute(
+            "INSERT INTO query_history(id, session_id, query_text, modality, intent, plan_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (history_id, session_id, query[:2000], modality[:20], intent[:80], json.dumps(plan), int(time.time())),
+        )
+    return history_id
+
+
+def list_query_history(session_id: str, page: int = 1, page_size: int = 20, search: str = "") -> List[Dict[str, object]]:
+    offset = max(0, page - 1) * max(1, min(page_size, 50))
+    limit = max(1, min(page_size, 50))
+    with _lock, _connection() as connection:
+        rows = connection.execute(
+            "SELECT id, query_text, modality, intent, created_at FROM query_history "
+            "WHERE session_id = ? AND query_text LIKE ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            (session_id, f"%{search[:100]}%", limit, offset),
+        ).fetchall()
+    return [
+        {"id": row[0], "query": row[1], "modality": row[2], "intent": row[3], "timestamp": row[4]}
+        for row in rows
+    ]
+
+
+def get_query_history(session_id: str, history_id: str) -> Optional[Dict[str, object]]:
+    with _lock, _connection() as connection:
+        row = connection.execute(
+            "SELECT id, query_text, modality, intent, plan_json, created_at FROM query_history "
+            "WHERE session_id = ? AND id = ?",
+            (session_id, history_id),
+        ).fetchone()
+    if not row:
+        return None
+    return {
+        "id": row[0], "query": row[1], "modality": row[2], "intent": row[3],
+        "plan": json.loads(row[4]), "timestamp": row[5],
+    }
+
+
+def delete_query_history(session_id: str, history_id: str) -> bool:
+    with _lock, _connection() as connection:
+        cursor = connection.execute("DELETE FROM query_history WHERE session_id = ? AND id = ?", (session_id, history_id))
+        return cursor.rowcount > 0
