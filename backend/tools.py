@@ -7,7 +7,7 @@ import re
 import contextvars
 import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeoutError
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from html import unescape
 from email.utils import parsedate_to_datetime
 from pathlib import PurePosixPath
@@ -16,6 +16,10 @@ from urllib.parse import parse_qs, quote, urlparse
 import xml.etree.ElementTree as ET
 
 import requests
+try:
+    from .connectors.weather import get_weather
+except ImportError:
+    from connectors.weather import get_weather
 from bs4 import BeautifulSoup
 
 logger = logging.getLogger("auralytix.providers")
@@ -75,6 +79,7 @@ SEARCH_FILLER_WORDS = {
     "those", "in", "on", "at", "to", "of", "by", "it", "its", "me", "my", "please", "show", "find", "search",
     "latest", "recent", "today", "week", "breaking", "current", "change", "changes", "changed", "changing",
     "news", "headlines", "happen", "happened", "happening", "tell", "give", "explain", "know", "want", "need",
+    "situation",
 }
 
 
@@ -239,6 +244,32 @@ def _google_news_search(query: str, limit: int = 6) -> List[Dict[str, Any]]:
         limit=limit,
         result_type="News",
     )
+
+
+def _published_datetime(value: Any) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        parsed = parsedate_to_datetime(str(value))
+    except (TypeError, ValueError, OverflowError):
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _filter_recent_articles(articles: List[Dict[str, Any]], cutoff: datetime) -> List[Dict[str, Any]]:
+    recent = [
+        (published, article)
+        for article in articles
+        if (published := _published_datetime(article.get("publishedAt"))) is not None
+        and published >= cutoff
+    ]
+    recent.sort(key=lambda item: item[0], reverse=True)
+    return [article for _published, article in recent]
 
 
 def _wikipedia_search(query: str, limit: int = 6) -> List[Dict[str, Any]]:
@@ -528,6 +559,7 @@ def _relevant_results(query: str, results: List[Dict[str, Any]]) -> List[Dict[st
         "those", "in", "on", "at", "to", "of", "by", "it", "its", "me", "my", "please", "show", "find", "search",
         "latest", "recent", "today", "week", "breaking", "current", "change", "changes", "changed", "changing",
         "news", "headlines", "happen", "happened", "happening", "tell", "give", "explain", "know", "want", "need",
+        "situation",
     }
     def normalize_token(token: str) -> str:
         if len(token) > 4 and token.endswith("ies"):
@@ -666,8 +698,14 @@ def web_search(query: str) -> List[Dict[str, Any]]:
 
 def news_search(query: str) -> List[Dict[str, Any]]:
     """Retrieve recent news through paid NewsAPI only when enabled or public feeds."""
+    recent_request = bool(re.search(
+        r"\b(?:this week|today|latest|recent|breaking|what changed|current events|situation|state of affairs)\b",
+        query,
+        re.I,
+    ))
+    recent_cutoff = datetime.now(timezone.utc) - timedelta(days=7) if recent_request else None
     topic_query = re.sub(
-        r"\b(?:find|search|show|give me|latest|recent|breaking|news|headlines|about|youtube|videos?|lectures?|tutorials?|watch|this week|today|what changed|current events)\b",
+        r"\b(?:find|search|show|give me|latest|recent|breaking|news|headlines|about|youtube|videos?|lectures?|tutorials?|watch|this week|today|what changed|current events|situation|state of affairs)\b",
         " ",
         query,
         flags=re.I,
@@ -697,6 +735,8 @@ def news_search(query: str) -> List[Dict[str, Any]]:
                     "publishedAt": article.get("publishedAt"),
                     "description": article.get("description") or "",
                 })
+            if recent_cutoff:
+                articles = _filter_recent_articles(articles, recent_cutoff)
             if articles:
                 return _relevant_results(query, articles) or articles
         except (requests.RequestException, ValueError, TypeError):
@@ -705,7 +745,7 @@ def news_search(query: str) -> List[Dict[str, Any]]:
     # Public RSS feeds are quicker and more reliable here than the search HTML pages,
     # which can return a bot-check page with HTTP 202 and no result elements.
     variants = _search_query_variants(topic_query)[:2]
-    if re.search(r"\b(?:this week|today|latest|recent|breaking|what changed|current events)\b", query, re.I):
+    if recent_request:
         variants = [variant + " when:7d" for variant in variants]
     rss_articles = []
     executor = ThreadPoolExecutor(max_workers=max(2, len(variants) * 2))
@@ -743,7 +783,10 @@ def news_search(query: str) -> List[Dict[str, Any]]:
             "publishedAt": item.get("publishedAt"),
             "description": item.get("snippet") or "",
         } for item in rss_articles if item.get("url")]
-        return _relevant_results(query, normalized_articles) or normalized_articles
+        if recent_cutoff:
+            normalized_articles = _filter_recent_articles(normalized_articles, recent_cutoff)
+        if normalized_articles:
+            return _relevant_results(query, normalized_articles) or normalized_articles
 
     try:
         response = requests.get(
@@ -769,6 +812,8 @@ def news_search(query: str) -> List[Dict[str, Any]]:
                 "publishedAt": published,
                 "description": "",
             })
+        if recent_cutoff:
+            articles = _filter_recent_articles(articles, recent_cutoff)
         if articles:
             _record_provider("GDELT", "returned results")
             return _relevant_results(query, articles) or articles
@@ -782,6 +827,10 @@ def news_search(query: str) -> List[Dict[str, Any]]:
             _record_provider("GDELT", "invalid response")
             logger.warning("GDELT returned an invalid response (%s)", type(exc).__name__)
         pass
+
+    # Undated web results should not be presented as current news.
+    if recent_request:
+        return []
 
     # A generic search fallback keeps the news panel useful when RSS and GDELT are unavailable.
     results = duckduckgo_search(topic_query, limit=6)
@@ -830,54 +879,17 @@ def _weather_chart(times: List[Any], values: List[Any]) -> Optional[Dict[str, An
 
 
 def _open_meteo_weather(city: str) -> Dict[str, Any]:
-    geo = requests.get(
-        "https://geocoding-api.open-meteo.com/v1/search",
-        params={"name": city, "count": 1, "language": "en", "format": "json"},
-        timeout=(2, 4),
-    )
-    geo.raise_for_status()
-    results = geo.json().get("results") or []
-    if not results:
-        return {"error": "I could not match that place. Include a city and country, for example 'Pune, India'."}
-    place = results[0]
-    forecast = requests.get(
-        "https://api.open-meteo.com/v1/forecast",
-        params={
-            "latitude": place["latitude"],
-            "longitude": place["longitude"],
-            "current": "temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m",
-            "hourly": "temperature_2m",
-            "forecast_days": 1,
-            "timezone": "auto",
-            "wind_speed_unit": "ms",
-        },
-        timeout=(2, 4),
-    )
-    forecast.raise_for_status()
-    data = forecast.json()
-    current = data.get("current") or {}
-    hourly = data.get("hourly") or {}
-    times = hourly.get("time") or []
-    temperatures = hourly.get("temperature_2m") or []
-    current_time = current.get("time")
-    if current_time:
-        try:
-            current_datetime = datetime.fromisoformat(current_time)
-            offset = next((index for index, value in enumerate(times) if datetime.fromisoformat(value) >= current_datetime), 0)
-            times, temperatures = times[offset:offset + 8], temperatures[offset:offset + 8]
-        except (TypeError, ValueError):
-            times, temperatures = times[:8], temperatures[:8]
+    result = get_weather(city)
+    if result.get("error"):
+        return result
+    points = result.get("points") or []
     return {
-        "city": ", ".join(part for part in [place.get("name"), place.get("admin1"), place.get("country")] if part),
-        "temperature": current.get("temperature_2m"),
-        "condition": _weather_description(current.get("weather_code")),
-        "humidity": current.get("relative_humidity_2m"),
-        "wind_speed": current.get("wind_speed_10m"),
-        "lat": place.get("latitude"),
-        "lon": place.get("longitude"),
-        "observed_at": current.get("time"),
-        "provider": "Open-Meteo",
-        "chart": _weather_chart(times, temperatures),
+        **result,
+        "chart": {
+            "title": "Hourly temperature forecast",
+            "labels": [point["time"][11:16] for point in points],
+            "values": [point["temperature"] for point in points],
+        } if len(points) >= 2 else None,
     }
 
 
@@ -928,7 +940,8 @@ def weather_info(city: str) -> Dict[str, Any]:
 
     try:
         result = _open_meteo_weather(clean_city)
-        _record_provider("Open-Meteo", "returned results" if not result.get("error") else "no results")
+        status = result.get("provider_status") or ("returned results" if not result.get("error") else "no results")
+        _record_provider("Open-Meteo", status)
         return result
     except requests.RequestException as exc:
         status = _request_failure_status(exc)
@@ -1108,6 +1121,7 @@ def youtube_search(query: str) -> List[Dict[str, Any]]:
         })
         if len(videos) >= 5:
             break
+    _record_provider("YouTube", "returned results" if videos else "no results")
     return videos
 
 

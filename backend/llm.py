@@ -56,7 +56,7 @@ def _provider_settings() -> Optional[Dict[str, str]]:
             return None
         return {
             "provider": provider,
-            "url": "https://api.groq.com/openai/v1/responses",
+            "url": "https://api.groq.com/openai/v1/chat/completions",
             "key": key,
             "model": os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"),
         }
@@ -146,25 +146,19 @@ def synthesize_answer(
             response.raise_for_status()
             content = (response.json().get("message") or {}).get("content")
         elif settings["provider"] == "groq":
-            input_messages = [
-                message for message in messages
-                if message.get("role") in {"user", "assistant"}
-            ]
             response = requests.post(
                 settings["url"],
                 headers={"Authorization": "Bearer " + settings["key"], "Content-Type": "application/json"},
                 json={
                     "model": settings["model"],
-                    "instructions": system_prompt,
-                    "input": input_messages,
-                    "max_output_tokens": 950,
-                    "reasoning": {"effort": "low"},
-                    "store": False,
+                    "messages": messages,
+                    "max_tokens": 950,
+                    "temperature": 0.2,
                 },
                 timeout=(2, 9),
             )
             response.raise_for_status()
-            content = _responses_api_text(response.json())
+            content = (((response.json().get("choices") or [{}])[0].get("message") or {}).get("content"))
         else:
             headers = {"Authorization": "Bearer " + settings["key"], "Content-Type": "application/json"}
             payload = {
@@ -193,3 +187,31 @@ def synthesize_answer(
     except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
         logger.warning("Reasoning provider unavailable (%s)", type(exc).__name__)
         return None
+
+
+def local_ollama_json(system_prompt: str, user_content: str) -> Dict[str, Any]:
+    """Request a JSON object from the configured local Ollama model."""
+    base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
+    url = base_url + ("/chat" if base_url.endswith("/api") else "/api/chat")
+    response = requests.post(
+        url,
+        json={
+            "model": os.getenv("OLLAMA_MODEL", "llama3.1"),
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            "stream": False,
+            "format": "json",
+            "options": {"temperature": 0.1},
+        },
+        timeout=(2, 8),
+    )
+    response.raise_for_status()
+    content = (response.json().get("message") or {}).get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("Ollama returned an empty response.")
+    payload = json.loads(content)
+    if not isinstance(payload, dict):
+        raise ValueError("Ollama response must be a JSON object.")
+    return payload

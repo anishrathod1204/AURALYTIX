@@ -38,15 +38,20 @@ logger = logging.getLogger("auralytix")
 
 try:
     from .agent import AuralytixAgent, clear_session
+    from .charting import recommend_charts
     from .llm import llm_is_configured
     from .stt import transcribe_audio
-    from .storage import prune_expired_history, storage_ready
+    from .storage import (
+        delete_query_history, get_query_history, list_query_history,
+        prune_expired_history, storage_ready,
+    )
     from .tools import integration_status
 except ImportError:
     from agent import AuralytixAgent, clear_session
+    from charting import recommend_charts
     from llm import llm_is_configured
     from stt import transcribe_audio
-    from storage import prune_expired_history, storage_ready
+    from storage import delete_query_history, get_query_history, list_query_history, prune_expired_history, storage_ready
     from tools import integration_status
 
 MAX_AUDIO_BYTES = 20 * 1024 * 1024
@@ -140,6 +145,13 @@ class QueryResponse(BaseModel):
     dashboard_data: Dict[str, Any] = Field(default_factory=dict)
     answer_pending: bool = False
     task_id: Optional[str] = None
+    plan: Dict[str, Any] = Field(default_factory=dict)
+
+
+class ChartRecommendationRequest(BaseModel):
+    answer: str = Field(min_length=1, max_length=20000)
+    sources: List[Dict[str, Any]] = Field(default_factory=list, max_length=30)
+    api_data: Dict[str, Any] = Field(default_factory=dict)
 
 
 @app.get("/")
@@ -180,6 +192,14 @@ async def handle_query(req: QueryRequest):
         raise HTTPException(status_code=502, detail="The research request could not be completed. Try again shortly.")
 
 
+@app.post("/charts/recommend")
+async def chart_recommendations(req: ChartRecommendationRequest):
+    try:
+        return await asyncio.to_thread(recommend_charts, req.answer, req.sources, req.api_data)
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+
 @app.get("/query/answer/{task_id}")
 async def query_answer_update(task_id: str):
     try:
@@ -201,6 +221,30 @@ async def delete_session(session_id: str):
     except Exception as exc:
         logger.error("Session cleanup failed (%s)", type(exc).__name__)
         raise HTTPException(status_code=503, detail="This session could not be cleared right now.")
+
+
+@app.get("/history")
+async def history(session_id: Optional[str] = None, page: int = 1, page_size: int = 20, search: str = ""):
+    clean_id = clean_session_id(session_id)
+    return {"items": await asyncio.to_thread(list_query_history, clean_id, page, page_size, search)}
+
+
+@app.get("/history/{history_id}")
+async def history_item(history_id: str, session_id: Optional[str] = None):
+    clean_id = clean_session_id(session_id)
+    item = await asyncio.to_thread(get_query_history, clean_id, history_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="This history item was not found.")
+    return item
+
+
+@app.delete("/history/{history_id}")
+async def delete_history_item(history_id: str, session_id: Optional[str] = None):
+    clean_id = clean_session_id(session_id)
+    deleted = await asyncio.to_thread(delete_query_history, clean_id, history_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="This history item was not found.")
+    return {"deleted": True, "id": history_id}
 
 
 async def save_audio_upload(request: Request) -> str:

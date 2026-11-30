@@ -88,3 +88,21 @@ only an empty workspace remnant.
   Do not publicly launch until the custom domain is connected, the favicon is present,
   the hosting badge is removed, and the privacy policy and terms are reviewed and complete.
   See DESIGN_AND_LAUNCH_GATES.md.
+
+8. Dashboard plans and history
+------------------------------
+  Query responses include a validated `plan` object with summary, chart, map, news,
+  video, and graph recommendation components. Query history is stored in the same
+  SQLite database and is scoped to the browser session. Open `/history` in the
+  frontend to search, reopen, or delete saved plans without calling external APIs.
+
+  Optional local routing and context memory use:
+    OLLAMA_BASE_URL=http://localhost:11434
+    OLLAMA_MODEL=llama3.1
+    OLLAMA_EMBEDDING_MODEL=nomic-embed-text
+    CHROMA_ENABLED=true
+    CHROMA_PATH=./data/chroma
+
+  The backend installs `langchain-core`, `langchain-ollama`, and `chromadb`.
+  If Ollama or Chroma is unavailable, the existing explicit provider router and
+  SQLite session history remain available.

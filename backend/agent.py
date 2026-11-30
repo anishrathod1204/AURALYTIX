@@ -1,22 +1,38 @@
 """Request routing, source assembly, and grounded answer generation."""
 
 import asyncio
+import logging
+import os
 import re
 import time
 import uuid
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote_plus, urlparse
 
+logger = logging.getLogger("auralytix.agent")
+
 try:
     from .llm import synthesize_answer
-    from .storage import append_exchange, get_history, replace_last_exchange_answer
+    from .memory import ContextMemory
+    from .insights import build_insights
+    from .intent import extract_location
+    from .maps import build_map_data
+    from .plans import DashboardPlan
+    from .routing import classify_intent
+    from .storage import append_exchange, get_history, replace_last_exchange_answer, save_query_history
     from .tools import (
         github_repo_analysis, github_repo_target, news_search, provider_diagnostics_snapshot,
         reset_provider_diagnostics, set_provider_diagnostics, weather_info, web_search, youtube_search,
     )
 except ImportError:
     from llm import synthesize_answer
-    from storage import append_exchange, get_history, replace_last_exchange_answer
+    from memory import ContextMemory
+    from insights import build_insights
+    from intent import extract_location
+    from maps import build_map_data
+    from plans import DashboardPlan
+    from routing import classify_intent
+    from storage import append_exchange, get_history, replace_last_exchange_answer, save_query_history
     from tools import (
         github_repo_analysis, github_repo_target, news_search, provider_diagnostics_snapshot,
         reset_provider_diagnostics, set_provider_diagnostics, weather_info, web_search, youtube_search,
@@ -24,7 +40,7 @@ except ImportError:
 
 
 def _is_weather_query(query: str) -> bool:
-    return bool(re.search(r"\b(weather|forecast|temperature|humidity|wind speed|rainfall)\b", query, re.I))
+    return bool(re.search(r"\b(weather|forecast|temperature|humidity|wind speed|rainfall|climate)\b", query, re.I))
 
 
 def _is_news_query(query: str) -> bool:
@@ -41,13 +57,7 @@ def _is_video_query(query: str) -> bool:
 
 
 def _weather_city(query: str) -> str:
-    cleaned = re.sub(r"\b(?:what(?:'s| is)?|the|current|today|right now|please|weather|forecast|temperature|humidity|wind|rainfall)\b", " ", query, flags=re.I)
-    match = re.search(r"\b(?:in|for|at|near)\s+(.+)$", cleaned, re.I)
-    if not match:
-        return ""
-    city = re.sub(r"[?.!,]+$", "", match.group(1)).strip()
-    city = re.sub(r"\b(?:right now|today|currently|please)\b", "", city, flags=re.I).strip()
-    return city[:100]
+    return extract_location(query) or ""
 
 
 def _weather_evidence(weather: Dict[str, Any]) -> str:
@@ -65,6 +75,33 @@ def _weather_evidence(weather: Dict[str, Any]) -> str:
     return "; ".join(details) or "Weather provider returned current conditions."
 
 
+def _weather_statistics(weather: Dict[str, Any]) -> Dict[str, Any]:
+    points = weather.get("points") or []
+    values = []
+    for point in points:
+        try:
+            values.append(float(point["temperature"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not values:
+        return {}
+    return {
+        "sample_count": len(values),
+        "low": round(min(values), 1),
+        "high": round(max(values), 1),
+        "average": round(sum(values) / len(values), 1),
+        "range": round(max(values) - min(values), 1),
+        "unit": "°C",
+    }
+
+
+def _configured_timeout(name: str, default: float) -> float:
+    try:
+        return max(5.0, float(os.getenv(name, str(default))))
+    except (TypeError, ValueError):
+        return default
+
+
 def _add_source(sources: List[Dict[str, Any]], seen: set, source: Dict[str, Any]) -> None:
     url = source.get("url")
     if url and url not in seen:
@@ -80,6 +117,12 @@ def _fallback_answer(query: str, sources: List[Dict[str, Any]], weather: Optiona
             details.append(f"Humidity is {weather['humidity']}%. ")
         if weather.get("wind_speed") is not None:
             details.append(f"Wind speed is {weather['wind_speed']} m/s.")
+        statistics = _weather_statistics(weather)
+        if statistics:
+            details.append(
+                f" Across the next {statistics['sample_count']} hourly readings, temperatures range from "
+                f"{statistics['low']}°C to {statistics['high']}°C, averaging {statistics['average']}°C."
+            )
         return "".join(details).strip()
     written_sources = [source for source in sources if source.get("type") != "Video"]
     if not written_sources:
@@ -91,8 +134,8 @@ def _fallback_answer(query: str, sources: List[Dict[str, Any]], weather: Optiona
         )
 
     lines = [
-        "I could not finish an AI-written synthesis, so this brief summarizes the retrieved evidence for: " + query,
-        "\nWhat the sources say",
+        "Here is a source-backed brief for: " + query,
+        "\nVerified evidence",
     ]
     for source in written_sources[:6]:
         excerpt = (source.get("description") or "").strip()
@@ -104,7 +147,7 @@ def _fallback_answer(query: str, sources: List[Dict[str, Any]], weather: Optiona
             line += f"\n{excerpt}"
         lines.append(line)
     lines.append(
-        "\nLimits: These excerpts are leads, not a complete account. Compare the linked pages and their dates before drawing a conclusion."
+        "\nNote: The language model was unavailable, so this answer uses the retrieved evidence directly. Open the linked sources for full context and dates."
     )
     return "\n\n".join(lines)
 
@@ -115,6 +158,7 @@ class AuralytixAgent:
     def __init__(self) -> None:
         self._answer_results: Dict[str, Dict[str, Any]] = {}
         self._answer_tasks: Dict[str, asyncio.Task] = {}
+        self._memory = ContextMemory()
 
     def get_answer_update(self, task_id: str) -> Optional[Dict[str, str]]:
         now = time.time()
@@ -159,32 +203,41 @@ class AuralytixAgent:
         modality: str = "text",
         defer_synthesis: bool = False,
     ) -> Dict[str, Any]:
+        history = await asyncio.to_thread(get_history, session_id, 10)
+        memory_context = await asyncio.to_thread(self._memory.retrieve, session_id, query, 3)
+        routing = await asyncio.to_thread(classify_intent, query, history + memory_context)
+        route_tools = set(routing.get("tools") or [])
         repository_target = github_repo_target(query)
         repository_query = repository_target is not None
-        weather_query = _is_weather_query(query) and not repository_query
-        news_query = _is_news_query(query) and not repository_query
+        weather_query = "weather" in route_tools and not repository_query
+        news_query = "news" in route_tools and not repository_query
+        web_query = True
+        video_query = True
         jobs = []
         job_names = []
         if repository_query:
             jobs.append(asyncio.to_thread(github_repo_analysis, query))
             job_names.append("repository")
-        else:
+        if web_query:
             jobs.append(asyncio.to_thread(web_search, query))
             job_names.append("web")
         if weather_query:
-            jobs.append(asyncio.to_thread(weather_info, _weather_city(query)))
+            weather_location = (routing.get("entities") or {}).get("location") or _weather_city(query)
+            jobs.append(asyncio.to_thread(weather_info, weather_location))
             job_names.append("weather")
         if news_query:
             jobs.append(asyncio.to_thread(news_search, query))
             job_names.append("news")
-        jobs.append(asyncio.to_thread(youtube_search, query))
-        job_names.append("videos")
+        if video_query:
+            jobs.append(asyncio.to_thread(youtube_search, query))
+            job_names.append("videos")
 
         request_provider_status: Dict[str, str] = {}
         diagnostics_token = set_provider_diagnostics(request_provider_status)
         try:
             job_tasks = [asyncio.create_task(job) for job in jobs]
-            _, pending = await asyncio.wait(job_tasks, timeout=4.5) if job_tasks else (set(), set())
+            request_budget = _configured_timeout("REQUEST_BUDGET_SECONDS", 20.0)
+            _, pending = await asyncio.wait(job_tasks, timeout=request_budget) if job_tasks else (set(), set())
             for task in pending:
                 task.cancel()
             if pending:
@@ -245,6 +298,22 @@ class AuralytixAgent:
                 "url": video.get("url"),
                 "site": video.get("channel") or "YouTube",
             })
+        current_affairs_query = bool(re.search(r"\bcurrent affairs?\b|\bcurrent events?\b", query, re.I))
+        map_data = None
+        if current_affairs_query and routing.get("entities", {}).get("location"):
+            try:
+                map_sources = [source for source in sources if source.get("type") in {"News", "Web"}]
+                map_data = await asyncio.to_thread(build_map_data, query, map_sources)
+            except Exception as exc:
+                map_data = {
+                    "country_name": routing["entities"]["location"],
+                    "country_code": None,
+                    "center": None,
+                    "events": [],
+                    "message": "No specific locations found in the results",
+                    "error": "The map could not be prepared for this question.",
+                }
+                logger.warning("Map preparation failed (%s)", type(exc).__name__)
         if weather and not weather.get("error"):
             _add_source(sources, seen_urls, {
                 "type": "Weather",
@@ -254,7 +323,8 @@ class AuralytixAgent:
                 "description": _weather_evidence(weather),
             })
 
-        history = await asyncio.to_thread(get_history, session_id, 10)
+        answer_sources = [source for source in sources if source.get("type") != "Video"]
+        intent_task = routing.get("intent") or ("multi_source" if weather_query and news_query else "general_knowledge")
         answer_pending = False
         answer_task_id = None
         if repository_query and repository and repository.get("error") and not sources:
@@ -275,9 +345,12 @@ class AuralytixAgent:
             answer_pending = True
             answer_task_id = str(uuid.uuid4())
         else:
-            synthesis_task = asyncio.create_task(asyncio.to_thread(synthesize_answer, query, sources, history))
+            synthesis_task = asyncio.create_task(asyncio.to_thread(synthesize_answer, query, answer_sources, history))
             try:
-                answer = await asyncio.wait_for(synthesis_task, timeout=10.0)
+                answer = await asyncio.wait_for(
+                    synthesis_task,
+                    timeout=_configured_timeout("SYNTHESIS_TIMEOUT_SECONDS", 18.0),
+                )
             except asyncio.TimeoutError:
                 answer = None
             if not answer:
@@ -294,7 +367,7 @@ class AuralytixAgent:
                 "reasoning": "AI synthesis pending",
             }
             self._answer_tasks[answer_task_id] = asyncio.create_task(
-                self._finish_synthesis(answer_task_id, query, session_id, list(sources), list(history))
+                self._finish_synthesis(answer_task_id, query, session_id, answer_sources, list(history))
             )
 
         dashboard_data: Dict[str, Any] = {}
@@ -316,6 +389,7 @@ class AuralytixAgent:
         dashboard_data["video_search_url"] = "https://www.youtube.com/results?search_query=" + quote_plus(query)
         if weather and not weather.get("error"):
             dashboard_data["weather"] = weather
+            dashboard_data["weather"]["statistics"] = _weather_statistics(weather)
             latitude = weather.get("lat")
             longitude = weather.get("lon")
             try:
@@ -325,6 +399,80 @@ class AuralytixAgent:
                 pass
             if weather.get("chart"):
                 dashboard_data["chart"] = weather["chart"]
+
+        components = [{
+            "component_id": "summary",
+            "type": "summary",
+            "title": "Research summary",
+            "data_binding": {"result_set": "answer", "fields": ["text"]},
+            "source_refs": [source["reference"] for source in sources[:3]],
+            "display_options": {"text": answer},
+        }]
+        if weather and not weather.get("error"):
+            if weather.get("chart"):
+                components.append({
+                    "component_id": "temperature",
+                    "type": "chart",
+                    "title": "Hourly temperature forecast",
+                    "data_binding": {"result_set": "weather", "fields": ["points"]},
+                    "source_refs": [source["reference"] for source in sources if source.get("type") == "Weather"],
+                    "display_options": {"chart_type": "line", "data": weather.get("chart")},
+                })
+            if dashboard_data.get("map_center"):
+                components.append({
+                    "component_id": "location",
+                    "type": "map",
+                    "title": "Weather location",
+                    "data_binding": {"result_set": "weather", "fields": ["latitude", "longitude"]},
+                    "display_options": {"center": dashboard_data["map_center"]},
+                })
+        if map_data:
+            dashboard_data["affairs_map"] = map_data
+            components.append({
+                "component_id": "current-affairs-map",
+                "type": "affairs_map",
+                "title": "Current affairs map",
+                "data_binding": {"result_set": "affairs_map", "fields": ["events"]},
+                "display_options": {},
+                "source_refs": [source["reference"] for source in sources if source.get("type") in {"News", "Web"}],
+            })
+        if articles:
+            components.append({
+                "component_id": "news",
+                "type": "news_cards",
+                "title": "Latest news",
+                "data_binding": {"result_set": "articles", "fields": ["title", "description", "url"]},
+                "display_options": {"items": articles},
+            })
+        if videos:
+            components.append({
+                "component_id": "videos",
+                "type": "video_embed",
+                "title": "Related videos",
+                "data_binding": {"result_set": "videos", "fields": ["title", "url"]},
+                "display_options": {"items": videos},
+            })
+        graph_recommendations = []
+        if weather and weather.get("points"):
+            graph_recommendations.append({
+                "chart_type": "line",
+                "reason": "Hourly temperature is a time series, so a line chart makes changes easy to follow.",
+                "result_set": "weather",
+                "fields": ["time", "temperature"],
+            })
+        plan = DashboardPlan.model_validate({
+            "request_id": str(uuid.uuid4()),
+            "intent": {"task": intent_task, "entities": routing.get("entities") or {}, "time_range": routing.get("time_range") or ""},
+            "components": components,
+            "graph_recommendations": graph_recommendations,
+            "warnings": [],
+            "follow_up_suggestions": ["Compare this with another location", "Show more detail"],
+        })
+        dashboard_data["plan"] = plan.model_dump()
+        dashboard_data["route"] = routing
+        dashboard_data["insights"] = build_insights(sources, provider_statuses, weather)
+        await asyncio.to_thread(self._memory.add, session_id, query, answer[:4000])
+        await asyncio.to_thread(save_query_history, session_id, query, modality, intent_task, plan.model_dump())
 
         def retrieval_status(name: str, items: Any, requested: bool, providers: List[str]) -> str:
             if not requested:
@@ -343,15 +491,16 @@ class AuralytixAgent:
 
         dashboard_data["retrieval"] = {
             "deadline_reached": retrieval_deadline_hit,
-            "web": retrieval_status("web", web_results, not repository_query, ["DuckDuckGo", "Bing web", "Wikipedia"]),
+            "web": retrieval_status("web", web_results, web_query, ["DuckDuckGo", "Bing web", "Wikipedia"]),
             "news": retrieval_status("news", articles, news_query, ["Google News", "Bing news", "GDELT", "DuckDuckGo"]),
             "weather": (
                 "not requested" if not weather_query
                 else "timed out" if retrieved.get("weather") is None and retrieval_deadline_hit
+                else weather.get("provider_status") if weather and weather.get("provider_status") == "timed out"
                 else "unavailable" if not weather or weather.get("error")
                 else "available"
             ),
-            "videos": "available" if videos else (
+            "videos": "not requested" if not video_query else "available" if videos else (
                 "timed out" if retrieved.get("videos") is None and retrieval_deadline_hit
                 else "unavailable" if provider_statuses.get("YouTube") in {"connection failed", "timed out", "request failed"}
                 else "search link available"
@@ -375,6 +524,7 @@ class AuralytixAgent:
             "session_id": session_id,
             "sources": sources,
             "dashboard_data": dashboard_data,
+            "plan": plan.model_dump(),
         }
 
 

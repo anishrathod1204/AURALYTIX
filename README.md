@@ -4,7 +4,7 @@
 
 # AURALYTIX
 
-Search the web, inspect public GitHub repositories, and get a source-linked research brief with related videos when available. News and local weather are added when a question calls for them.
+Search the web and YouTube for every question, inspect public GitHub repositories, and get a source-linked research brief. News and local weather are added when a question calls for them, with hourly Open-Meteo forecasts, current-affairs maps, and optional Plotly charts.
 
 ## Run locally on Windows
 
@@ -36,8 +36,11 @@ Run vercel dev -L from the repository root to exercise the service routing local
 ## What it does
 
 - Searches the full question and related topic terms, then ranks retrieved pages against the complete request.
-- Returns related YouTube videos when the public video provider has results.
+- Retrieves and displays related YouTube videos for every query when the public video provider has results, with a direct search link as a fallback.
 - Adds current news or weather data when relevant.
+- Uses Open-Meteo geocoding and forecast data for current conditions and the next 24 hourly temperatures.
+- Shows a Natural Earth country map for current-affairs questions, with only source-grounded and geocoded event markers.
+- Offers an optional chart recommendation after each answer. Chart data is checked against retrieved evidence/API data and charts use Plotly.
 - Builds the answer from retrieved evidence in the same API request, so serverless requests do not depend on an in-memory background task. If the reasoning provider times out, the app returns source excerpts and marks the timeout separately from a search failure.
 - If reasoning is unavailable, the source-based brief, links, and excerpts remain available.
 - Reviews public GitHub repositories using their metadata and a small set of text files. Repository code is never executed.
@@ -77,7 +80,9 @@ flowchart LR
 
 Set `LLM_PROVIDER` and the matching key in `backend/.env` for OpenRouter, Groq, OpenAI, or a local Ollama instance. Without a configured reasoning provider, AURALYTIX still returns retrieved sources and a source-based response. Optional paid search integrations remain off unless `ENABLE_PAID_APIS=true`; public fallbacks are used by default.
 
-Search questions are sent to the providers needed to retrieve results. Request diagnostics distinguish provider connection failures and timeouts from a successful search with no matches. Follow-up context is stored in the local SQLite database for up to 24 hours. Review the provider settings and retention behavior before using this project with sensitive queries.
+Chart recommendations and current-affairs event extraction use local Ollama through `OLLAMA_BASE_URL` and `OLLAMA_MODEL`; start Ollama and make the selected model available to use those optional features. Weather, search, source cards, and the neutral country map remain available when Ollama is offline.
+
+Every query is sent to web and YouTube search; news, weather, and repository-specific retrieval are added when relevant. Request diagnostics distinguish provider connection failures and timeouts from a successful search with no matches. Follow-up context is stored in the local SQLite database for up to 24 hours. Review the provider settings and retention behavior before using this project with sensitive queries.
 
 ## Public launch requirements
 

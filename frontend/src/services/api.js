@@ -43,6 +43,15 @@ export async function postQuery(query, sessionId = "default", modality = "text")
   return readResponse(response, "The analysis request failed.");
 }
 
+export async function postChartRecommendation(answer, sources, apiData = {}) {
+  const response = await fetch(endpoint("/charts/recommend"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ answer, sources, api_data: apiData }),
+  });
+  return readResponse(response, "Chart suggestions are unavailable right now. Please try again.");
+}
+
 export async function postTranscribe(file) {
   const form = new FormData();
   form.append("file", file);
@@ -68,4 +77,27 @@ export async function getHealth() {
 export async function deleteSession(sessionId = getSessionId()) {
   const response = await fetch(endpoint("/session/" + encodeURIComponent(sessionId)), { method: "DELETE" });
   return readResponse(response, "Could not clear this session.");
+}
+
+export async function getHistory({ page = 1, pageSize = 20, search = "" } = {}) {
+  const params = new URLSearchParams({
+    session_id: getSessionId(),
+    page: String(page),
+    page_size: String(pageSize),
+    search,
+  });
+  const response = await fetch(endpoint("/history?" + params.toString()));
+  return readResponse(response, "History could not be loaded.");
+}
+
+export async function getHistoryItem(id) {
+  const params = new URLSearchParams({ session_id: getSessionId() });
+  const response = await fetch(endpoint("/history/" + encodeURIComponent(id) + "?" + params.toString()));
+  return readResponse(response, "This history item could not be loaded.");
+}
+
+export async function deleteHistoryItem(id) {
+  const params = new URLSearchParams({ session_id: getSessionId() });
+  const response = await fetch(endpoint("/history/" + encodeURIComponent(id) + "?" + params.toString()), { method: "DELETE" });
+  return readResponse(response, "This history item could not be deleted.");
 }

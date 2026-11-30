@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { gsap } from "gsap";
 import { useLocation } from "react-router-dom";
 import { Activity, ArrowUpRight, AudioLines, Check, CircleAlert, Globe2, GitBranch, LoaderCircle, Newspaper, Search, Video, CloudSun } from "lucide-react";
 import { deleteSession, getAnswerUpdate, getHealth, getSessionId, postQuery } from "../services/api";
@@ -7,10 +8,13 @@ import SiteFooter from "../components/SiteFooter";
 import VoiceInput from "../components/VoiceInput";
 import NewsCard from "../components/NewsCard";
 import VideoEmbed from "../components/VideoEmbed";
+import DashboardRenderer from "../components/DashboardRenderer";
+import InsightStats from "../components/InsightStats";
+import ChartView from "../components/ChartView";
+import ChartRecommendationCard from "../components/ChartRecommendationCard";
 import { safeExternalUrl } from "../services/safeUrl";
 
 const MapView = lazy(() => import("../components/MapView"));
-const ChartView = lazy(() => import("../components/ChartView"));
 
 const examples = [
   { number: "01", label: "Policy watch", query: "What changed in AI policy this week?" },
@@ -49,6 +53,7 @@ function WeatherSummary({ weather, mapCenter }) {
   const hasTemperature = hasNumber(weather.temperature);
   const hasHumidity = hasNumber(weather.humidity);
   const hasWind = hasNumber(weather.wind_speed);
+  const statistics = weather.statistics || {};
   return (
     <section className="panel result-section" aria-labelledby="weather-heading">
       <div className="section-heading">
@@ -65,6 +70,13 @@ function WeatherSummary({ weather, mapCenter }) {
         {hasHumidity && <div><span>Humidity</span><strong>{Math.round(Number(weather.humidity))}%</strong></div>}
         {hasWind && <div><span>Wind</span><strong>{Number(weather.wind_speed).toFixed(1)} m/s</strong></div>}
       </div>
+      {statistics.sample_count > 0 && (
+        <div className="weather-statistics" aria-label="Weather statistics">
+          <div><span>Hourly average</span><strong>{statistics.average}°C</strong></div>
+          <div><span>Low / high</span><strong>{statistics.low}° / {statistics.high}°</strong></div>
+          <div><span>Temperature range</span><strong>{statistics.range}°C</strong></div>
+        </div>
+      )}
       {mapCenter && <Suspense fallback={<div className="visualization-loading">Loading map</div>}><MapView center={mapCenter} /></Suspense>}
     </section>
   );
@@ -185,17 +197,46 @@ export default function Dashboard() {
   const [error, setError] = useState("");
   const [health, setHealth] = useState(null);
   const [clearingSession, setClearingSession] = useState(false);
+  const [historyPlan, setHistoryPlan] = useState(null);
   const inputRef = useRef(null);
+  const resultsRef = useRef(null);
 
   useEffect(() => {
     getHealth().then(setHealth).catch(() => setHealth({ status: "offline", integrations: {} }));
   }, []);
 
   useEffect(() => {
+    const elements = document.querySelectorAll("[data-reveal]");
+    gsap.fromTo(elements, { opacity: 0, y: 18 }, {
+      opacity: 1,
+      y: 0,
+      duration: 0.65,
+      stagger: 0.07,
+      ease: "power3.out",
+      clearProps: "transform",
+    });
+  }, []);
+
+  useEffect(() => {
+    const container = resultsRef.current;
+    if (!container || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return undefined;
+    const cards = container.querySelectorAll(
+      ".answer-panel, .chart-recommendation, .result-section, .insight-summary, .source-note",
+    );
+    const animation = gsap.fromTo(
+      cards,
+      { opacity: 0, y: 12 },
+      { opacity: 1, y: 0, duration: 0.35, stagger: 0.045, ease: "power2.out", clearProps: "transform" },
+    );
+    return () => animation.kill();
+  }, [results?.plan?.request_id, results?.query]);
+
+  useEffect(() => {
     const sharedResult = location.state?.result;
     if (sharedResult) {
       setResults(sharedResult);
       setQuery(sharedResult.transcript || sharedResult.query || "");
+      setHistoryPlan(location.state?.history_plan || null);
     }
   }, [location.state]);
 
@@ -254,6 +295,7 @@ export default function Dashboard() {
     const cleanQuery = value.trim();
     if (!cleanQuery || loading) return;
     setQuery(cleanQuery);
+    setHistoryPlan(null);
     setLoading(true);
     setError("");
     try {
@@ -280,6 +322,7 @@ export default function Dashboard() {
 
   const handleVoiceResult = (response) => {
     setResults(response);
+    setHistoryPlan(null);
     setQuery(response.transcript || "");
     setError("");
   };
@@ -312,7 +355,9 @@ export default function Dashboard() {
     <div className="site-shell">
       <Navbar />
       <main className="dashboard-main">
-        <header className="page-heading series-heading">
+        <div className="aurora-orb aurora-orb-one" aria-hidden="true" />
+        <div className="aurora-orb aurora-orb-two" aria-hidden="true" />
+        <header className="page-heading series-heading" data-reveal>
           <div className="heading-overline">
             <div className="eyebrow"><span className="eyebrow-line" />AURALYTIX ORIGINAL / LIVE RESEARCH</div>
             <span className="edition-mark">RESEARCH DESK&nbsp;&nbsp; · &nbsp;&nbsp;01</span>
@@ -331,7 +376,7 @@ export default function Dashboard() {
           </div>
         </header>
 
-        <section className="provider-strip" aria-label="Provider configuration" id="connections">
+        <section className="provider-strip" aria-label="Provider configuration" id="connections" data-reveal>
           <div className="provider-strip-heading">
             <div><span className="section-kicker">Provider status</span><span className="provider-caption">Live providers and public fallbacks</span></div>
             <span className={"backend-state " + (health?.status === "healthy" ? "is-ready" : health?.status === "offline" ? "is-offline" : "is-degraded")}>
@@ -347,7 +392,7 @@ export default function Dashboard() {
         </section>
 
         <div className="workspace-grid" id="research">
-          <aside className="query-column">
+          <aside className="query-column" data-reveal>
             <section className="panel query-panel" aria-labelledby="query-heading">
               <div className="section-heading">
                 <div>
@@ -407,7 +452,7 @@ export default function Dashboard() {
             </section>
           </aside>
 
-          <section className="results-column" aria-label="Analysis results" aria-live="polite">
+          <section className="results-column" aria-label="Analysis results" aria-live="polite" data-reveal>
             {loading ? (
               <div className="panel empty-state">
                 <LoaderCircle className="spinning-icon" aria-hidden="true" size={26} />
@@ -415,7 +460,8 @@ export default function Dashboard() {
                 <p>Checking the providers available for this question.</p>
               </div>
             ) : results ? (
-              <div className="result-stack">
+              <div className="result-stack" ref={resultsRef}>
+                {historyPlan && <DashboardRenderer plan={historyPlan} data={results.dashboard_data} />}
                 <section className="panel answer-panel" aria-labelledby="answer-heading">
                   <div className="section-heading">
                     <div>
@@ -430,10 +476,30 @@ export default function Dashboard() {
                   {dashboard.retrieval?.reasoning === "reasoning timeout" && <p className="answer-status-note">The reasoning provider did not finish in time. This brief uses the retrieved source excerpts directly.</p>}
                   {dashboard.retrieval?.reasoning === "no sources" && <p className="answer-status-note">No written sources came back, so this request could not produce a verified current brief. Check the provider statuses below.</p>}
                 </section>
+                <ChartRecommendationCard
+                  key={results.plan?.request_id || results.query}
+                  answer={results.answer || ""}
+                  sources={sources}
+                  apiData={weather ? { weather } : {}}
+                />
 
                 <RetrievalCoverage retrieval={dashboard.retrieval} />
+                <InsightStats insights={dashboard.insights} />
+                {dashboard.insights?.charts?.length > 0 && (
+                  <section className="insight-charts" aria-label="Computed statistical diagrams">
+                    {dashboard.insights.charts.map((chart) => (
+                      <ChartView key={chart.id} title={chart.title} data={chart} />
+                    ))}
+                  </section>
+                )}
                 <RepositorySummary repository={dashboard.repository} />
                 {weather && <WeatherSummary weather={weather} mapCenter={mapCenter} />}
+                {dashboard.affairs_map && (
+                  <DashboardRenderer
+                    plan={{ components: [{ component_id: "current-affairs-map", type: "affairs_map", title: "Current affairs map" }] }}
+                    data={dashboard}
+                  />
+                )}
                 {dashboard.chart && <Suspense fallback={<div className="visualization-loading">Loading forecast chart</div>}><ChartView title={dashboard.chart.title || "Returned data"} data={dashboard.chart} /></Suspense>}
 
                 {articles.length > 0 && (
